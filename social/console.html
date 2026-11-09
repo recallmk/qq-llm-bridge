@@ -15,6 +15,7 @@
 let token='',data=null,working=false;
 const $=id=>document.getElementById(id);
 const names={pending:'待执行',running:'执行中',draft_complete:'草稿完成',pending_publish:'待发布',confirming:'结果待确认',succeeded:'成功',failed:'失败',cancelled:'取消'};
+const searchNames={searching:'搜索中',reading:'读取候选中',read:'取得可用材料',no_candidates:'未取得可识别候选',only_seen:'候选均已读过',no_usable_sources:'没有可用阅读材料',no_daily_budget:'阅读额度已用完',interrupted:'已中断，保留进度'};
 function el(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n}
 function link(url,label){const n=el('a',label);try{const u=new URL(url);if(u.protocol==='https:'&&u.hostname==='www.xiaohongshu.com'){n.href=u.href;n.target='_blank';n.rel='noreferrer'}}catch{}return n}
 async function api(route,body){const r=await fetch(route,{method:body?'POST':'GET',headers:{'x-qq-token':token,...(body?{'content-type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});const v=await r.json();if(!r.ok||v.ok===false)throw Error(v.error||'读取失败');return v}
@@ -26,15 +27,16 @@ fill('schedule',[el('p','下次固定浏览：'+when(v.schedule.browse.next)),el
 $('switches').textContent='浏览：'+(v.switches.browsePaused?'已暂停':'启用')+'　发布：'+(v.switches.publishPaused?'已暂停':'启用');
 $('cost').textContent=v.budget.billing==='subscription_quota'?'现有订阅额度；额外 AI credits 禁用。实际金额未知，不按免费或 DeepSeek 单价推算。今日模型请求 '+v.budget.modelCallsToday+' 次。':'今日社交费用估算/保守预留 ¥'+v.budget.chargedTodayCny.toFixed(4)+'；模型请求 '+v.budget.modelCallsToday+' 次。';
 if(document.activeElement.tagName!=='INPUT'){$('daily').value=v.budget.dailyCny;$('weekly').value=v.budget.weeklyCny;$('shared').value=v.budget.sharedBackgroundDailyCny}
-const l=v.budget.limits;$('limits').textContent='每平台每天最多 '+l.itemsPerPlatform+' 条，每任务累计 '+l.taskMinutes+' 分钟；每日模型最多 '+l.modelCallsPerDay+' 次；图片输入 '+l.imageInputsPerDay+' 张，视频处理 '+l.videoSecondsPerDay+' 秒；原创素材最多 '+l.generatedImagesPerPost+' 张。'+(v.budget.tokenHardCapSupported?'单次输出 token 设限。':'CLI 无已核验的服务端 token 硬上限，按请求数、60秒和应用层输出字符限制。');
+const l=v.budget.limits;$('limits').textContent='每平台每天最多 '+l.itemsPerPlatform+' 条，每任务累计 '+l.taskMinutes+' 分钟；每日模型最多 '+l.modelCallsPerDay+' 次；单次模型等待最多 '+(v.budget.modelTimeoutSeconds||60)+' 秒，且不超过任务剩余时间；图片输入 '+l.imageInputsPerDay+' 张，视频处理 '+l.videoSecondsPerDay+' 秒；原创素材最多 '+l.generatedImagesPerPost+' 张。'+(v.budget.tokenHardCapSupported?'单次输出 token 设限。':'CLI 无已核验的服务端 token 硬上限，按请求数、等待时间和应用层输出字符限制。');
 fill('accounts',v.accounts.map(a=>{const n=el('div');n.append(el('p',a.platform+' · '+a.accountId));for(const mode of ['browse','publish'])n.append(el('p',(mode==='browse'?'浏览':'发布')+'：'+(a[mode]?.status||'尚未检查')+(a[mode]?.reason?' · '+a[mode].reason:'')));for(const p of a.posts||[]){const r=el('p',(p.creator||'')+' · '+p.publishedAt+' ');r.append(link(p.url,'查看帖子'));n.append(r)}return n}));
 fill('interests',v.interests.length?v.interests.map(i=>el('p',i.topic+' · '+i.stance+' · '+(i.stability==='tentative'?'初步倾向':'不同时间与来源支持')+' · '+i.reason)):[el('p','尚未从自然阅读中形成兴趣记录。')]);
 fill('reports',v.reports.length?v.reports.map(r=>el('p',r.at+' · '+r.code+' · '+r.message,'error')):[el('p','没有待处理报告。')]);
 fill('tasks',v.tasks.length?v.tasks.map(t=>{
-const d=el('details'),s=el('summary',(t.kind==='browse'?'浏览':'发布')+' · '+t.period+' · '+(t.result?.sharedQuotaSatisfied?'共享账号本周配额已完成':t.result?.skipped?'本次不发帖':names[t.status]||t.status));
-d.append(s,el('p',t.id),el('p','可用来源 '+t.actualSourceCount+' 条；'+(t.reason||t.result?.reason||'')));
+const d=el('details'),s=el('summary',(t.kind==='browse'?'浏览':'发布')+' · '+t.period+' · '+(t.result?.sharedQuotaSatisfied?'共享账号本周配额已完成':t.result?.skipped?'本次不发帖':t.result?.outcome==='no_material'?'已结束，未取得可用材料':names[t.status]||t.status));
+d.append(s,el('p',t.id),el('p','可用来源 '+t.actualSourceCount+' 条；'+(t.result?.reason||t.reason||'')));
 if(t.plan?.reason)d.append(el('p','为什么想读：'+t.plan.reason));
 for(const q of t.plan?.queries||[])d.append(el('p','想弄明白：'+q.topic+' · '+q.question));
+for(const p of t.searchProgress||[])d.append(el('p','搜索 '+p.topic+'：'+(searchNames[p.status]||p.status)+'；候选 '+p.candidates+'，已读跳过 '+p.seen+'，本次打开 '+p.opened+'，可用 '+p.usable+(p.code?' · '+p.code:'')));
 for(const source of t.readingSources||[]){const p=el('p',readDepth(source)+(Number.isFinite(source.readChars)?' · '+source.readChars+' 字':'')+(source.truncated?' · 后续文字未读取':'')+' ');p.append(link(source.url,source.title||'查看原帖'));d.append(p)}
 if(t.readingResult)d.append(el('p','保留记忆 '+t.readingResult.memories+' 条，兴趣变化 '+t.readingResult.interests+' 条，临时笔记 '+t.readingResult.notes+' 条。'));
 if(t.result?.url)d.append(link(t.result.url,'已确认帖子'));

@@ -1355,7 +1355,7 @@ if (existsSync(path.join(HERE, 'social.config.json'))) {
       model: async (prompt, options) => {
         const sid = 'qq2-social-' + newToken(); let release;
         try {
-          const result = await runtime.prompt(sid, prompt, 60000, {
+          const result = await runtime.prompt(sid, prompt, Math.max(1, Math.min(120000, options.timeoutMs || 60000)), {
             access: 'fish', contextToken: '', socialJsonOnly: true, jsonOnly: true, persist: false,
             identity: readFileSync(path.join(HERE, 'persona.md'), 'utf8'),
             ownerTools: false, qzoneAllowed: false, maxTokens: options.maxTokens,

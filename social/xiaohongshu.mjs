@@ -5,6 +5,14 @@ const CREATOR = 'https://creator.xiaohongshu.com/';
 const PUBLISH = 'https://creator.xiaohongshu.com/publish/publish?from=homepage&target=image';
 const MANAGER = 'https://creator.xiaohongshu.com/new/note-manager';
 const CONSUMER = 'https://www.xiaohongshu.com/';
+export function noteIdFromUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || !['www.xiaohongshu.com', 'xiaohongshu.com'].includes(url.hostname) ||
+      url.username || url.password || url.port) return null;
+    return url.pathname.match(/^\/(?:explore|discovery\/item|search_result)\/([0-9a-f]{24})\/?$/i)?.[1].toLowerCase() || null;
+  } catch { return null; }
+}
 export function detectGate(snapshot) {
   if (/请完成(?:安全)?验证|拖动.*滑块|验证码验证|访问频次异常|操作频繁|安全验证中/.test(snapshot.text)) throw fault('CHALLENGE', '平台要求用户完成验证');
   if (/\/login(?:[/?]|$)/.test(snapshot.url) || /短信登录|扫码登录/.test(snapshot.text) && !/笔记管理|小红书账号/.test(snapshot.text)) throw fault('AUTH_REQUIRED', '小红书登录失效');
@@ -62,13 +70,14 @@ export class Xiaohongshu {
       const snapshot = await this.browser.snapshot(); detectGate(snapshot);
       const rows = await this.browser.run(candidateLimit => {
         const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
-        return [...document.querySelectorAll('a[href*="/explore/"],a[href*="/discovery/item/"]')].filter(visible).map(e => ({
+        return [...document.querySelectorAll('a[href*="/explore/"],a[href*="/discovery/item/"],a[href*="/search_result/"]')].filter(visible).map(e => ({
           originalUrl: e.href, title: (e.innerText || e.getAttribute('title') || '').trim().slice(0, 160)
-        })).filter(r => /\/(?:explore|discovery\/item)\/[0-9a-f]{24}/i.test(r.originalUrl)).slice(0, candidateLimit * 3);
+        })).filter(r => /\/(?:explore|discovery\/item|search_result)\/[0-9a-f]{24}(?:[/?#]|$)/i.test(r.originalUrl)).slice(0, candidateLimit * 3);
       }, candidateLimit);
       const unique = new Map();
       for (const row of rows) {
-        const id = row.originalUrl.match(/\/(?:explore|discovery\/item)\/([0-9a-f]{24})/i)?.[1];
+        const id = noteIdFromUrl(row.originalUrl);
+        if (!id) continue;
         if (!unique.has(id) || !unique.get(id).title && row.title) unique.set(id, row);
       }
       candidates = [...unique.values()].slice(0, candidateLimit);
@@ -81,7 +90,7 @@ export class Xiaohongshu {
     return candidates;
   }
   async read(row, topic, ownPosts = []) {
-    const contentId = row.originalUrl.match(/\/(?:explore|discovery\/item)\/([0-9a-f]{24})/i)?.[1];
+    const contentId = noteIdFromUrl(row.originalUrl);
     if (!contentId) throw fault('PATH_DENIED', '不是允许的笔记链接');
     await this.browser.navigate(row.originalUrl);
     let snapshot, data;

@@ -6,7 +6,8 @@ import { atomic, readJson, mkdir, acquireLock, hash, fault, cleanError, text } f
 import { localParts, weekOf, inWindow, nextSlot } from './time.mjs';
 import { Browser } from './browser.mjs';
 import { platformFor } from './xiaohongshu.mjs';
-import { interestView, active, safeTopic, sourceValid, commitReading, publicContext, validateDraft, similar } from './memory.mjs';
+import { interestView, active, safeTopic, sourceValid, commitReading, publicContext, validateDraft, similar,
+  relatedReadingContext, selectPublicationSources } from './memory.mjs';
 import { renderAssets } from './assets.mjs';
 import { planningPrompt, readingPrompt, draftingPrompt } from './prompts.mjs';
 
@@ -160,7 +161,9 @@ export class SocialService {
       this.store.save();
       if (text(result.text, c.limits.outputCharsPerCall + 1).length > c.limits.outputCharsPerCall) throw fault('INVALID_RESULT', '模型文本超出上限');
       this.checkpoint(task);
-      return JSON.parse(String(result.text || '').trim().replace(/^\x60\x60\x60(?:json)?\s*/i, '').replace(/\s*\x60\x60\x60$/, ''));
+      const parsed = JSON.parse(String(result.text || '').trim().replace(/^\x60\x60\x60(?:json)?\s*/i, '').replace(/\s*\x60\x60\x60$/, ''));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw fault('INVALID_RESULT', '模型需要返回一个JSON对象');
+      return parsed;
     } catch (error) {
       if (row.status === 'reserved') { row.status = 'uncertain_charged_at_reservation'; row.reason = error.code || 'MODEL_FAILED'; this.store.save(); }
       if (error instanceof SyntaxError) throw fault('INVALID_RESULT', '模型没有返回完整 JSON');
@@ -169,11 +172,46 @@ export class SocialService {
   }
   async ensurePlan(task) {
     if (task.plan) return;
+    const state = this.store.value;
+    // A same-day publishing top-up continues the questions already chosen by
+    // this bot, leaving the remaining request allowance for the actual draft.
+    if (task.kind === 'publish') {
+      const reading = Object.values(state.tasks).find(t => t.kind === 'browse' && t.period === this.day()
+        && t.status !== 'cancelled' && Array.isArray(t.plan?.queries));
+      if (reading) { task.plan = structuredClone(reading.plan); task.planOrigin = reading.id; this.store.save(); return; }
+    }
     const seeds = (await this.seedTopics()).map(safeTopic).filter(Boolean).slice(0, 6);
-    const result = await this.callModel(task, planningPrompt(this.config.botName, interestView(this.store.value.interests).slice(-6), seeds));
+    const recentReads = Object.values(state.tasks).filter(t => t.kind === 'browse' && t.id !== task.id && t.plan)
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 4).reverse()
+      .flatMap(t => t.plan.queries.map(q => ({ topic: q.topic, question: q.question, at: t.updatedAt })));
+    const previousPosts = this.config.accounts.filter(a => a.enabled && a.ownerAuthorized && a.accountId)
+      .flatMap(a => this.shared(a).value.posts).sort((a, b) => Date.parse(a.confirmedAt) - Date.parse(b.confirmedAt)).slice(-4)
+      .map(p => ({ topic: p.topic, summary: text(p.comparisonText, 120), creator: p.creator }));
+    const notes = state.notes.filter(n => Date.parse(n.expiresAt) > Date.now()).slice(-3);
+    const result = await this.callModel(task, planningPrompt(this.config.botName, interestView(state.interests).slice(-6), seeds,
+      { recentReads, previousPosts, notes }));
     if (!Array.isArray(result.queries) || result.queries.length > 2 || result.queries.filter(q => q.exploration).length > 1) throw fault('INVALID_RESULT', '选题格式无效');
     task.plan = { reason: text(result.reason, 300), queries: result.queries.map(q => ({ topic: safeTopic(q.topic), question: text(q.question, 120), exploration: q.exploration === true })).filter(q => q.topic) };
     this.store.save();
+  }
+  readingInput(task) {
+    const original = task.sources.filter(sourceValid), context = relatedReadingContext(this.store.value, original);
+    return this.sourceInput(original, sources => readingPrompt(sources, context.memories, context.interests,
+      { queries: task.plan?.queries || [], notes: context.notes }));
+  }
+  sourceInput(original, promptForSources) {
+    // Keep a single model call within this instance's existing admission budget.
+    // The saved evidence snapshot is the same excerpt that the model receives.
+    for (const limit of [900, 700, 500, 300, 160]) {
+      const sources = original.map(s => {
+        const chars = [...String(s.excerpt || '')], excerpt = chars.slice(0, limit).join('');
+        return { ...s, excerpt, providedChars: [...excerpt].length,
+          promptExcerptTruncated: s.promptExcerptTruncated === true || chars.length > limit };
+      });
+      const prompt = promptForSources(sources);
+      if (Buffer.byteLength(prompt, 'utf8') + 4000 <= this.config.limits.inputTokensPerCall) return { sources, prompt };
+    }
+    throw fault('BUDGET', '当前公开材料无法装入本实例输入预算');
   }
   async withAccount(account, fn, mode = 'publish') {
     const savedConnection = readJson(path.join(this.shared(account).root, 'connection.json'), {});
@@ -196,6 +234,10 @@ export class SocialService {
     if (!accounts.length) throw fault('CONFIG', '尚无明确绑定的账号');
     if (accounts.every(a => readJson(path.join(this.shared(a).root, 'connection.json'), {}).browse?.status === 'paused')) throw fault('AUTH_REQUIRED', '浏览端已暂停，需用户完成登录并检查连接');
     await this.ensurePlan(task);
+    if (!task.plan.queries.length) {
+      transition(task, 'succeeded', { result: { actuallyRead: 0, selectedMemories: 0, interestChanges: 0,
+        reason: '这次没有想继续读的问题，保持安静' }, retryAt: null }); return;
+    }
     for (const a of accounts) {
       if (task.accountProgress[accountKey(a)] === 'done') continue;
       await this.withAccount(a, async api => {
@@ -205,9 +247,9 @@ export class SocialService {
       task.accountProgress[accountKey(a)] = 'done'; this.store.save();
     }
     if (!task.analyzed && task.sources.filter(sourceValid).length) {
-      const own = this.store.value;
-      const result = await this.callModel(task, readingPrompt(task.sources.filter(sourceValid), active(own.memories).slice(-6), active(own.interests).slice(-6)));
-      task.readingResult = commitReading(own, task, result, task.sources, this.config.limits); task.analyzed = true;
+      const input = this.readingInput(task);
+      const result = await this.callModel(task, input.prompt);
+      task.readingResult = commitReading(this.store.value, task, result, input.sources, this.config.limits); task.analyzed = true;
     }
     transition(task, 'succeeded', { result: { actuallyRead: task.sources.filter(s => !s.unavailable).length, unavailable: task.sources.filter(s => s.unavailable).length,
       selectedMemories: task.readingResult?.memories || 0, interestChanges: task.readingResult?.interests || 0, reason: task.sources.length ? '按实际读取范围完成' : '没有合适选题或可读取材料，允许提前结束' } });
@@ -217,28 +259,34 @@ export class SocialService {
     const state = this.store.value, today = this.day(), max = this.config.limits.itemsPerPlatform;
     const shared = this.shared(account).value;
     const alreadyToday = state.seen.filter(s => s.day === today && s.platform === account.platform).length;
-    let remaining = Math.max(0, max - alreadyToday), bad = 0;
-    if (targeted) remaining = Math.min(3, remaining);
-    for (const query of task.plan?.queries || []) {
+    let remaining = Math.max(0, max - alreadyToday);
+    if (targeted) remaining = Math.min(Math.max(0, 3 - task.sources.filter(s => s.targetedRead).length), remaining);
+    const queries = task.plan?.queries || [];
+    for (const [queryIndex, query] of queries.entries()) {
       if (!remaining) break;
       this.checkpoint(task);
-      const rows = await api.search(query.topic + ' ' + query.question, remaining);
+      // Leave room for each chosen question; a recurring interest must not get
+      // stuck on three already-seen search cards or consume the whole day's batch.
+      const allowance = Math.ceil(remaining / (queries.length - queryIndex));
+      let opened = 0, bad = 0;
+      const rows = await api.search(query.topic + ' ' + query.question, allowance);
       for (const row of rows) {
         this.checkpoint(task);
         const id = row.originalUrl.match(/\/(?:explore|discovery\/item)\/([0-9a-f]{24})/i)?.[1];
-        if (!id || state.seen.some(s => s.platform === account.platform && s.contentId === id)) { if (++bad >= 3) break; continue; }
+        if (!id || state.seen.some(s => s.platform === account.platform && s.contentId === id)) continue;
         const source = await api.read(row, query.topic, shared.posts);
+        source.readingQuestion = query.question;
+        if (targeted) source.targetedRead = true;
         const duplicate = state.seen.find(s => s.fingerprint === source.fingerprint || s.preview && similar(s.preview, source.excerpt));
         source.originKey = duplicate?.originKey || source.fingerprint;
         if (duplicate || source.origin === 'self') { source.unavailable = true; source.unavailableReason = duplicate ? 'same_or_reposted_evidence' : 'own_account_content'; }
         task.sources.push(source);
         state.seen.push({ platform: source.platform, contentId: source.contentId, at: source.fetchedAt, day: today, taskId: task.id,
           fingerprint: source.fingerprint, originKey: source.originKey, author: source.author, preview: source.excerpt.slice(0, 400), unavailable: !!source.unavailable });
-        this.store.save(); remaining--;
+        this.store.save(); remaining--; opened++;
         bad = source.unavailable || !source.excerpt ? bad + 1 : 0;
-        if (bad >= 3 || !remaining) break;
+        if (bad >= 3 || !remaining || opened >= allowance) break;
       }
-      if (bad >= 3) break;
     }
   }
   async publish(task) {
@@ -261,19 +309,34 @@ export class SocialService {
       }
       await api.capability();
       if (!task.draft) {
-        const recentReadCache = Object.values(this.store.value.tasks).filter(t => t.kind === 'browse' && Date.parse(t.updatedAt) > Date.now() - this.config.limits.notesKeepDays * 86400000).flatMap(t => t.sources || []);
-        let sources = [...task.sources, ...recentReadCache, ...this.store.value.notes.flatMap(n => n.sources || []), ...active(this.store.value.memories).flatMap(m => m.sources || [])];
-        sources = [...new Map(sources.filter(sourceValid).map(s => [s.id, s])).values()].sort((a,b)=>Date.parse(a.fetchedAt)-Date.parse(b.fetchedAt)).slice(-4);
-        if (!sources.length && !task.targetedAttempted) {
-          await this.ensurePlan(task); await api.verifyConsumer();
-          task.targetedAttempted = true; this.store.save(); await this.collect(task, account, api, true);
-          sources = task.sources.filter(sourceValid);
+        if (!task.draftText) {
+          const recentReadCache = Object.values(this.store.value.tasks).filter(t => t.kind === 'browse' && Date.parse(t.updatedAt) > Date.now() - this.config.limits.notesKeepDays * 86400000).flatMap(t => t.sources || []);
+          const own = this.store.value;
+          const candidates = [...task.sources, ...recentReadCache, ...own.notes.filter(n => Date.parse(n.expiresAt) > Date.now()).flatMap(n => n.sources || []),
+            ...active(own.memories).flatMap(m => m.sources || []), ...active(own.interests).flatMap(i => i.sources || [])];
+          let sources = selectPublicationSources(own, candidates, shared.value.posts);
+          if (!sources.length && !task.targetedAttempted) {
+            await this.ensurePlan(task); await api.verifyConsumer();
+            await this.collect(task, account, api, true); task.targetedAttempted = true; this.store.save();
+            sources = selectPublicationSources(own, [...candidates, ...task.sources], shared.value.posts);
+          }
+          if (!sources.length) {
+            transition(task, 'succeeded', { reason: '没有适合当前选题的正文材料，这次不发帖', result: { skipped: true }, retryAt: null }); return;
+          }
+          const context = relatedReadingContext(own, sources);
+          const input = this.sourceInput(sources, excerpts => draftingPrompt(this.config.botName, excerpts, context.interests,
+            shared.value.posts.slice(-4).map(p => ({ topic: p.topic, summary: text(p.comparisonText, 160) })), context));
+          const result = await this.callModel(task, input.prompt);
+          const draft = validateDraft(result, input.sources, shared.value.posts, this.config);
+          if (!draft) {
+            transition(task, 'succeeded', { reason: '这次没有值得分享的新内容，选择不发帖', result: { skipped: true }, retryAt: null }); return;
+          }
+          // Persist validated text before fallible rendering. Resume the same draft
+          // after an interruption instead of charging for another model rewrite.
+          task.draftText = draft; this.store.save();
         }
-        if (!sources.length) throw fault('NO_MATERIAL', '当周缺乏合格公开素材；定向阅读也没有可用内容');
-        const result = await this.callModel(task, draftingPrompt(this.config.botName, sources, interestView(this.store.value.interests), shared.value.posts.slice(-4).map(p => ({ topic: p.topic, summary: p.comparisonText.slice(0, 160) }))));
-        const draft = validateDraft(result, sources, shared.value.posts, this.config);
-        if (!draft) throw fault('NO_MATERIAL', '创作者判断本周素材不足以形成有价值原创内容');
-        this.checkpoint(task); task.draft = await renderAssets(browser, this.config, task, draft);
+        this.checkpoint(task); task.draft = await renderAssets(browser, this.config, task, task.draftText);
+        delete task.draftText;
         transition(task, 'draft_complete'); this.store.save(); transition(task, 'pending_publish'); this.store.save();
       } else if (task.status === 'running') transition(task, 'draft_complete');
       if (task.status === 'draft_complete') transition(task, 'pending_publish');
@@ -324,7 +387,10 @@ export class SocialService {
         tokenHardCapSupported: c.billing.mode !== 'subscription_quota', subscriptionActualCny: c.billing.mode === 'subscription_quota' ? null : undefined },
       interests: interestView(this.store.value.interests), memories: active(this.store.value.memories),
       interestHistory: this.store.value.interests.slice(-30), memoryHistory: this.store.value.memories.slice(-30),
-      tasks: Object.values(this.store.value.tasks).slice(-40).reverse().map(({ sources, plan, history, ...t }) => ({ ...t, actualSourceCount: sources?.length || 0, plan, history: history?.slice(-8) })),
+      tasks: Object.values(this.store.value.tasks).slice(-40).reverse().map(({ sources, plan, history, ...t }) => ({ ...t,
+        actualSourceCount: (sources || []).filter(sourceValid).length,
+        readingSources: (sources || []).map(s => ({ title: s.title, url: s.url, question: s.readingQuestion, readDepth: s.readDepth,
+          readRange: s.readRange, readChars: s.readChars, truncated: s.truncated, unavailable: !!s.unavailable })), plan, history: history?.slice(-8) })),
       accounts: c.accounts.map(a => ({ platform: a.platform, accountId: a.accountId, enabled: a.enabled, ...this.store.value.connections[accountKey(a)],
         ...readJson(path.join(this.shared(a).root, 'connection.json'), {}), posts: this.shared(a).value.posts.slice(-15) })),
       reports: this.store.value.reports.filter(r => !r.acknowledgedAt).slice(-30), lastError: this.lastError };

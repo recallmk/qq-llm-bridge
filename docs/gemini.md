@@ -48,3 +48,11 @@ QQ chat uses promptWithStartupRetry for one reconnect after a two-second delay, 
 Private diagnostics distinguish queued input from observed model input and record only controlled failure phase/cause/retry-safety fields. EOF, connection reset/refusal, DNS, timeout, TLS and service failures no longer collapse into an opaque model error. Local executor/model-metadata failures have their own non-retryable code. Loopback status adds lastStartupRetry with its delay and optional recoveredAt; it does not declare a recovered reply before one is verified.
 
 Validation: a real CLI transport-fault probe reached executor setup after input was recorded, and correctly did not retry. An ordinary call using the original proxy then returned the exact marker in about 18.5 seconds through the production wrapper, with one observed input and no tool calls. The positive pre-init EOF reconnect path was not reproduced; its recovery effect still requires natural observation. Both verification processes kept all tools and extra credits disabled and sent no QQ message. No persistent proxy/model/account settings were changed and no regression or historical offline self-check was run.
+
+## 从实际互动形成性格
+
+当前身份和表达约定按轮读取 `bridge/persona.md`，最初导入记录与已有记忆保留。普通文字私聊也允许 `[[SKIP]]` 自然收尾，不再强制转换成“在，你说”；具体求助仍要求正常回应。
+
+后台回顾改为读取当前场景最近窗口中尚未回顾的真人原话或公开材料，保留真实 `observationId`。没有新来源时保持安静；成功完成后追加已回顾的来源标识，失败不会标记成功，重启后仍能去重。这里只做近期回顾，不表示所有历史积压均已整理。原有费用、每日次数和时间窗口限制继续生效。
+
+桥接不再调用按成长阶段挑选剧情的模板，也不再因为几天没聊天就自动写入“冷落”，或把任意后续消息判为对拒绝的反应。历史记录仍可查，但旧后台感想不作为新事实或独立的人格证据。这些调整在本实例桥接内完成，不修改共享 vendor。

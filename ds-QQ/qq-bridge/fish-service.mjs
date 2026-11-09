@@ -161,7 +161,7 @@ export class FishService {
     }
     return { root, config, events };
   }
-  identity(events, config) {
+  identity(events, config, currentPersona = '') {
     const model = deriveSelf(events, { now: this.now().getTime(), growthDays: config.growthDays });
     const correction = personaCorrection(events, events.find(event => event.type === 'seed')?.id);
     if (correction) model.seed = correction.text;
@@ -169,7 +169,7 @@ export class FishService {
     const important = new Set([...model.beliefs.slice(0, 4).map(b => b.id), ...recent.map(e => e.id)]);
     const history = events.filter(e => important.has(e.id)).slice(-8)
       .map(e => `- [${e.id}] ${e.ts.slice(0, 10)} ${e.type}：${[...e.text].slice(0, 200).join('')}`);
-    const bridgeIdentity = [`## 起点\n${model.seed}`,
+    const bridgeIdentity = [`## 当前身份与相处方式\n${currentPersona || model.seed}`,
       model.name ? `当前聊天里沿用的称呼：${model.name}。` : '',
       history.length ? `## 这个场景里曾留下的话\n${history.join('\n')}\n这些旧记录只证明当时留下过这些说法，可能来自旧后台或已有修正；不当作新的独立事实或人格证据。需要原文和前因时用 her_recall，对照当前场景的真实观察。` : '',
       model.freshVoice ? `## 最近读过的外部说法\n${model.freshVoice.text}\n这是别人说的话，可以参考，不代表你的看法或已经核实的事实。` : '',
@@ -188,8 +188,12 @@ export class FishService {
   }
   async refresh(id, data) {
     const current = data ?? await this.ensure(id);
+    // The seed remains historical evidence. Current owner-authored interaction
+    // guidance is read each turn without resetting learned memories or age.
+    const persona = (await fs.readFile(this.persona, 'utf8')).replace(/^\uFEFF/, '').trim();
+    if (!persona || persona.length > 2000) throw new Error('当前人设须为非空且不超过2000字');
     const common = await this.companion.context(id, this.contextHints.get(id));
-    const identity = `${this.identity(current.events, current.config)}\n\n${common}\n\n${this.publicContext?.(this.contextHints.get(id)?.query || '') || ''}`;
+    const identity = `${this.identity(current.events, current.config, persona)}\n\n${common}\n\n${this.publicContext?.(this.contextHints.get(id)?.query || '') || ''}`;
     await writeAtomic(path.join(current.root, 'home', '她的身份.md'), identity);
     await rebuild(current.root, { now: this.now().getTime(), growthDays: current.config.growthDays });
     return identity;
@@ -261,10 +265,10 @@ export class FishService {
       }
       if (name === 'bili_look') {
         if (args.keyword && !screenPublicOutgoing(args.keyword).ok) throw new Error('这个搜索词不适合发到公开资料源');
-        if (!this.browseEnabled || !data.config.browse.enabled) return { value: { ok: false, text: '', note: '现在打不开。' }, identity: this.identity(data.events, data.config) };
+        if (!this.browseEnabled || !data.config.browse.enabled) return { value: { ok: false, text: '', note: '现在打不开。' }, identity: await this.refresh(id, data) };
         const today = dateKey(this.now());
         const used = data.events.filter((e) => e.type === 'meta' && e.text.startsWith(`qq-browse:${today}:`)).length;
-        if (used >= Math.max(0, Number(data.config.browse.perDay) || 0)) return { value: { ok: false, text: '', note: '今天先看到这里。' }, identity: this.identity(data.events, data.config) };
+        if (used >= Math.max(0, Number(data.config.browse.perDay) || 0)) return { value: { ok: false, text: '', note: '今天先看到这里。' }, identity: await this.refresh(id, data) };
         // Reserve before IO so retries/restarts cannot bypass a daily network limit.
         await appendEvent({ type: 'meta', text: `qq-browse:${today}:${Date.now()}` }, { source: 'system' }, data.root);
       }

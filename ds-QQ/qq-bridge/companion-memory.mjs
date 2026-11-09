@@ -20,6 +20,47 @@ const cancelled = () => Object.assign(new Error('记忆回合已结束'), { code
 const EVENT_RELATIONS = ['retelling', 'same_event', 'new_occurrence'];
 const IMPORTANT_CUE = /约定|答应|下次|别忘|记住|说好了|不用了|取消|不需要|改口|纠正|说错|其实不是|帮我|能不能帮|求助|怎么办|解决|完成|搞定|以后|更喜欢|不再/;
 
+const observationIndex = rows => new Map(rows.filter(r => r.record === 'observation').map(r => [r.id, r]));
+function evidenceTime(row, observations) {
+  const times = (row.evidenceIds ?? []).map(id => Date.parse(observations.get(id)?.ts)).filter(Number.isFinite);
+  return times.length ? Math.max(...times) : Date.parse(row.ts);
+}
+function involves(row, participants, observations) {
+  if (row.subjectId) return participants.has(row.subjectId);
+  return (row.evidenceIds ?? []).some(id => {
+    const source = observations.get(id);
+    return source?.source === 'chat_message' && participants.has(source.speakerId);
+  });
+}
+function recallObservations(rows, memories, { query = '', subjectId = '', limit = 8 } = {}) {
+  const observations = observationIndex(rows), tokens = tokensOf(query).slice(0, 80);
+  const bound = Math.max(6, Math.min(16, Number(limit) || 8));
+  // Empty recalls also power recentChat/background context: preserve their
+  // chronological window instead of pulling old evidence into recent dialogue.
+  if (!tokens.length && !subjectId) return [...observations.values()]
+    .sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts)).slice(-bound);
+  const recent = [...observations.values()].filter(r => (!subjectId || r.speakerId === String(subjectId))
+    && (!tokens.length || tokens.some(t => r.text.toLowerCase().includes(t))))
+    .sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts));
+  const evidence = memories.map(r => (r.evidenceIds ?? []).map(id => observations.get(id)).filter(Boolean)
+    .sort((a, b) => Number(b.source === 'chat_message' || b.source === 'public_material')
+      - Number(a.source === 'chat_message' || a.source === 'public_material') || Date.parse(b.ts) - Date.parse(a.ts)));
+  const selected = new Map();
+  // Give each selected memory a source before filling additional evidence.
+  // Sources may include another speaker or self; they remain labelled as such.
+  for (let index = 0; index < 6 && selected.size < bound; index++) {
+    for (const sources of evidence) {
+      if (sources[index]) selected.set(sources[index].id, sources[index]);
+      if (selected.size >= bound) break;
+    }
+  }
+  for (const row of recent) {
+    if (selected.size >= bound) break;
+    selected.set(row.id, row);
+  }
+  return [...selected.values()].sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+}
+
 // Projection is rebuilt from append-only facts. Corrections withdraw the old votes;
 // delivered text, diaries and summaries never create another independent event.
 export function derivePersonality(rows, now = Date.now()) {
@@ -494,14 +535,18 @@ export class CompanionMemory {
       return { ok: true, closures, continuity: this.activeContinuity(rows).slice(-12) };
     });
   }
-  select(rows, { query = '', subjectId = '', limit = 8, history = false } = {}) {
+  select(rows, { query = '', subjectId = '', limit = 8, history = false, participants = [], includeParticipantContext = false } = {}) {
     const tokens = tokensOf(query).slice(0, 80), now = this.now().getTime();
+    const observations = observationIndex(rows), current = new Set(participants.map(String));
+    const subject = new Set(subjectId ? [String(subjectId)] : []);
     const candidates = history ? rows.filter(r => r.record === 'memory') : this.active(rows);
-    return candidates.filter(r => !subjectId || r.subjectId === String(subjectId)).map(r => {
+    return candidates.filter(r => !subjectId || involves(r, subject, observations)).map(r => {
       const haystack = `${r.topic} ${r.text} ${r.reason ?? ''} ${r.context ?? ''}`.toLowerCase();
       const match = tokens.reduce((n, t) => n + (haystack.includes(t) ? Math.min(t.length, 8) : 0), 0);
-      return { r, match, score: match * 4 + 1 / (1 + Math.max(0, now - Date.parse(r.ts)) / (14 * DAY)) };
-    }).filter(s => !tokens.length || s.match > 0).sort((a, b) => b.score - a.score)
+      const participant = involves(r, current, observations), at = evidenceTime(r, observations);
+      return { r, match, participant, at, score: match * 4 + (participant ? 8 : 0) + 1 / (1 + Math.max(0, now - at) / (14 * DAY)) };
+    }).filter(s => !tokens.length || s.match > 0 || (includeParticipantContext && s.participant))
+      .sort((a, b) => b.score - a.score || b.at - a.at)
       .slice(0, Math.max(1, Math.min(12, Number(limit) || 8))).map(s => s.r);
   }
   recall(scope, args = {}) {
@@ -509,11 +554,8 @@ export class CompanionMemory {
       const rows = await this.rows(scope), query = String(args.query ?? ''), selected = this.select(rows, args);
       const continuity = this.activeContinuity(rows, args).filter(r => (!args.subjectId || r.participants.includes(String(args.subjectId)))
         && (!query || tokensOf(query).some(t => `${r.topic} ${r.text}`.toLowerCase().includes(t)))).slice(-8);
-      const wanted = new Set([...selected, ...continuity].flatMap(r => r.evidenceIds)), tokens = tokensOf(query).slice(0, 80);
-      const observations = rows.filter(r => r.record === 'observation' && (!args.subjectId || r.speakerId === String(args.subjectId)))
-        .filter(r => wanted.has(r.id) || (!tokens.length || tokens.some(t => r.text.toLowerCase().includes(t))))
-        .sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts)).slice(-Math.max(6, Math.min(16, Number(args.limit) || 8)));
-      return { memories: selected, continuity, observations: observations.map(r => ({ ...r, observationId: r.id })), note: '只回忆当前场景；自述、印象、外部说法、自身判断分开。结束和到期事项不作为当前约定，history=true可查历史。' };
+      const observations = recallObservations(rows, [...selected, ...continuity], args);
+      return { memories: selected, continuity, observations: observations.map(r => ({ ...r, observationId: r.id })), note: '只回忆当前场景；自述、印象、外部说法、自身判断分开。定向回忆优先给记忆来源，来源较多时仍有条数上限，缺失原话不补写。结束和到期事项不作为当前约定，history=true可查历史。' };
     });
   }
   consolidationBatch(scope, { limit = 18, charLimit = 12000, selection = 'backlog' } = {}) {
@@ -613,17 +655,18 @@ export class CompanionMemory {
   context(scope, { query = '', participants = [] } = {}) {
     return this.serial(async () => {
       const rows = await this.rows(scope); await this.publish(rows);
-      const personality = derivePersonality(await this.core(), this.now().getTime()).slice(0, 8), related = this.select(rows, { query, limit: 5 });
-      const people = this.active(rows).filter(r => ['person', 'impression'].includes(r.kind) && participants.map(String).includes(r.subjectId)).slice(-5);
-      const memories = [...new Map([...people, ...related].map(r => [r.id, r])).values()].slice(0, 8);
+      const personality = derivePersonality(await this.core(), this.now().getTime()).slice(0, 8);
+      const related = this.select(rows, { query, participants, includeParticipantContext: true, limit: 8 });
+      const memories = related, observations = observationIndex(rows);
       const coreText = personality.map(s => `- 关于「${s.topic}」：${LABELS[s.stance]}${s.settled ? '；不同真实经历留下的倾向' : '；初步倾向，仍可改变'}${s.reconsidering ? '；也有反例，正在重新考虑' : ''}`).join('\n');
       const labels = { person: '对方自述', impression: '对这个人的印象', episode: '共同经历', world: '听说的世界知识', self: '当时自己的看法', style: '当前场景的表达倾向（暂定）' };
-      const scoped = memories.map(r => `- [${r.id}] ${r.ts.slice(0, 10)} ${labels[r.kind]}${r.subjectId ? `（speakerId=${r.subjectId}）` : ''}：${cut(r.text, 220)}${r.reason ? `；理由：${cut(r.reason, 100)}` : ''}${r.context ? `；适用：${cut(r.context, 80)}` : ''}${r.exceptions?.length ? `；例外：${r.exceptions.map(s => cut(s, 60)).join('；')}` : ''}${r.counterEvidence?.length ? `；反例：${r.counterEvidence.map(s => cut(s, 60)).join('；')}` : ''}${r.changeReason ? `；改变依据：${cut(r.changeReason, 100)}` : ''}；来源 ${r.evidenceIds.join(', ')}。`);
+      const scoped = memories.map(r => `- [${r.id}] 来源记录于 ${new Date(evidenceTime(r, observations)).toISOString().slice(0, 10)} ${labels[r.kind]}${r.subjectId ? `（speakerId=${r.subjectId}）` : ''}：${cut(r.text, 220)}${r.reason ? `；理由：${cut(r.reason, 100)}` : ''}${r.context ? `；适用：${cut(r.context, 80)}` : ''}${r.exceptions?.length ? `；例外：${r.exceptions.map(s => cut(s, 60)).join('；')}` : ''}${r.counterEvidence?.length ? `；反例：${r.counterEvidence.map(s => cut(s, 60)).join('；')}` : ''}${r.changeReason ? `；改变依据：${cut(r.changeReason, 100)}` : ''}；来源 ${r.evidenceIds.join(', ')}。`);
       const continuation = this.activeContinuity(rows).filter(r => !participants.length || r.participants.some(id => participants.map(String).includes(id))).slice(-6);
       this.hints.set(scope, { people: [...new Set(this.active(rows).filter(r => ['person', 'impression'].includes(r.kind)).map(r => r.subjectId))], topics: [...new Set(related.map(r => r.topic))] });
       return ['## 各个聊天里同一个我', coreText || '还没有反复经历后留下的共同偏好，可以慢慢了解。',
         '共同倾向只在相关时参考，不必复述或每次表态。历史判断可以改变；已修正判断不再支持当前倾向。',
         scoped.length ? `## 当前场景里相关的人与事\n${scoped.join('\n')}` : '',
+        '记忆日期是来源记录时间，不代表事情刚发生。原话里的“今天、明天、最近”按当时理解；心情、身体情况、位置和进度等旧状态不要直接当成现在，确实相关时再自然确认。先接住眼前的话，闲聊中顺势提最相关的一件旧事即可，对方要求回顾时再展开；不把记忆清单念出来，也不靠反复问候证明记得。人物自述只归对应speakerId，共同经历中的他人情况不要套给当前说话人。',
         continuation.length ? `## 当前场景仍有效的连续事项\n${continuation.map(r => `- [${r.id}] ${r.type}：${cut(r.text, 220)}；参与者 ${r.participants.join(',')}；有效至 ${r.expiresAt}；来源 ${r.evidenceIds.join(', ')}。`).join('\n')}\n只在下一次合适对话中延续；这些事项不授权主动发消息。解决、撤回或不再适用时记录结束状态。` : '',
         'companion_recall 按主题或speakerId回忆当前场景；companion_remember 用真实observationId保留值得记住的事；companion_continuity 根据本轮真人原话创建、修正或结束具体约定/未完事项，不强制每轮调用。',
         'person只记本人自述；impression是可修正的印象；episode是真实共同经历；world是外部说法；self必须有外界触发和自己已表达的判断。自己说过的话、日记和重复转述不能当作新的独立事实。',

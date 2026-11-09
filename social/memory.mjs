@@ -30,7 +30,65 @@ export function interestView(rows) {
     const stable = evidence.length >= 3 && new Set(evidence.map(s => s.authorKey).filter(Boolean)).size >= 2 && Math.max(...times) - Math.min(...times) >= 86400000;
     result.push({ topic, stance: last.stance, reason: last.reason, stability: stable ? 'supported_over_time' : 'tentative', independentSources: evidence.length, changedAt: last.at });
   }
-  return result;
+  return result.sort((a, b) => (Date.parse(a.changedAt) || 0) - (Date.parse(b.changedAt) || 0));
+}
+const rowTime = r => Date.parse(r.at || r.fetchedAt || r.changedAt || '') || 0;
+const topicMatch = (a, b) => {
+  a = normalize(a); b = normalize(b);
+  if (!a || !b) return 0;
+  if (a === b) return 3;
+  if (Math.min(a.length, b.length) >= 2 && (a.includes(b) || b.includes(a))) return 1;
+  return 0;
+};
+const currentNotes = state => (state.notes || []).filter(r => Date.parse(r.expiresAt) > Date.now());
+// Select by the present reading, not by whichever unrelated topic was saved last.
+export function relatedReadingContext(state, sources) {
+  const topics = [...new Set(sources.map(s => s.topic).filter(Boolean))], ids = new Set(sources.map(s => s.id));
+  const rank = rows => rows.map(row => ({ row, score: Math.max(0, ...topics.map(t => topicMatch(row.topic, t))) * 100
+    + ((row.sources || []).some(s => ids.has(s.id)) ? 20 : 0) }))
+    .filter(r => r.score > 0).sort((a, b) => b.score - a.score ||
+      Number(b.row.kind === 'self_judgment') - Number(a.row.kind === 'self_judgment') || rowTime(b.row) - rowTime(a.row));
+  const memories = active(state.memories || []);
+  // Each current topic needs its latest judgment ID to revise it, even when
+  // another topic has accumulated several unchanged copies of its judgment.
+  const judgments = [...new Map(topics.map(topic => memories.filter(r => r.kind === 'self_judgment' && topicMatch(r.topic, topic) === 3)
+    .sort((a, b) => rowTime(b) - rowTime(a))[0]).filter(Boolean).map(r => [r.id, r])).values()];
+  const judgmentIds = new Set(judgments.map(r => r.id));
+  const latestInterests = [...new Map(active(state.interests || []).map(r => [r.topic, r])).values()];
+  return {
+    memories: [...judgments, ...rank(memories).map(r => r.row).filter(r => !judgmentIds.has(r.id))].slice(0, 4),
+    interests: rank(latestInterests).slice(0, 4).map(r => r.row),
+    notes: rank(currentNotes(state)).slice(0, 3).map(r => r.row),
+  };
+}
+const publicationSource = s => sourceValid(s) && text(s.excerpt) &&
+  !['title_only', 'captions_excerpt', 'none'].includes(s.readDepth) &&
+  (s.readChars === undefined || s.readChars > 0) &&
+  s.readRange.some(range => /^(?:body|description|video_description)(?:_text|_excerpt|_full)?$/.test(range));
+// Keep one topic and independent material, with the bot's own reactions deciding priority.
+export function selectPublicationSources(state, candidates, priorPosts = []) {
+  const groups = new Map(), interests = interestView(state.interests || []);
+  for (const source of candidates.filter(publicationSource).sort((a, b) => rowTime(b) - rowTime(a))) {
+    const key = normalize(source.topic); if (!key) continue;
+    const group = groups.get(key) || { topic: source.topic, sources: [] };
+    const origin = source.originKey || source.fingerprint;
+    if (!group.sources.some(s => s.id === source.id || origin && (s.originKey || s.fingerprint) === origin || similar(s.excerpt, source.excerpt))) group.sources.push(source);
+    groups.set(key, group);
+  }
+  const ranked = [];
+  for (const group of groups.values()) {
+    const related = relatedReadingContext(state, group.sources), own = interests.filter(r => topicMatch(r.topic, group.topic));
+    const previous = priorPosts.filter(p => topicMatch(p.topic, group.topic) === 3);
+    const lastPostAt = Math.max(0, ...previous.map(p => Date.parse(p.publishedAtUTC || p.confirmedAt || p.publishedAt || '') || 0));
+    const newest = Math.max(...group.sources.map(rowTime));
+    const newReaction = [...related.memories, ...related.notes, ...related.interests].some(r => rowTime(r) > lastPostAt);
+    if (previous.length && lastPostAt && newest <= lastPostAt && !newReaction) continue;
+    const judgment = related.memories.filter(r => r.kind === 'self_judgment').length;
+    const score = own.length * 4 + judgment * 3 + related.notes.length * 2 + Math.min(group.sources.length, 3) - Math.min(previous.length, 4) * 4;
+    ranked.push({ ...group, score, newest });
+  }
+  ranked.sort((a, b) => b.score - a.score || b.newest - a.newest || a.topic.localeCompare(b.topic));
+  return ranked[0]?.sources.slice(0, 4) || [];
 }
 export function publicContext(state, query = '') {
   const q = normalize(query), relevant = topic => q && Array.from(topic).some((_, i) => topic.slice(i, i + 2).length === 2 && q.includes(topic.slice(i, i + 2)));
@@ -45,11 +103,14 @@ export function publicContext(state, query = '') {
 export function commitReading(state, task, result, sources, limits) {
   if (!Array.isArray(result.memories) || !Array.isArray(result.interests) || !Array.isArray(result.notes) ||
       result.memories.length > 4 || result.interests.length > 3 || result.notes.length > 8) throw fault('INVALID_RESULT', '整理格式或数量无效');
-  const byId = new Map(sources.filter(sourceValid).map(s => [s.id, s])), known = [...state.seen, ...state.memories.flatMap(m => m.sources || [])];
+  const byId = new Map(sources.filter(sourceValid).map(s => [s.id, s]));
+  // Permanent evidence must precede the current batch's seen row, which matches itself.
+  const known = [...state.memories.flatMap(m => m.sources || []), ...state.interests.flatMap(r => r.sources || []), ...state.seen];
   const linkSources = ids => {
     if (!Array.isArray(ids) || !ids.length || ids.length > 6 || ids.some(id => !byId.has(id))) throw fault('INVALID_RESULT', '缺少实际来源');
     return [...new Set(ids)].map(id => {
-      const s = structuredClone(byId.get(id)), old = known.find(o => o.fingerprint === s.fingerprint || (o.preview && similar(o.preview, s.excerpt)));
+      const s = structuredClone(byId.get(id)), old = known.find(o => o.platform === s.platform && o.contentId === s.contentId ||
+        s.fingerprint && o.fingerprint === s.fingerprint || similar(o.preview || o.excerpt, s.excerpt));
       s.originKey = old?.originKey || s.originKey || s.fingerprint; return s;
     });
   };
@@ -79,25 +140,26 @@ export function commitReading(state, task, result, sources, limits) {
 }
 export function validateDraft(result, sources, priorPosts, config) {
   if (result.skip === true) return null;
-  const allowed = sources.filter(sourceValid), byId = new Map(allowed.map(s => [s.id, s]));
-  if (!Array.isArray(result.sourceIds) || !result.sourceIds.length || result.sourceIds.some(id => !byId.has(id))) throw fault('INVALID_RESULT', '稿件必须有实际公开资料来源');
+  const allowed = sources.filter(publicationSource), byId = new Map(allowed.map(s => [s.id, s]));
+  if (!Array.isArray(result.sourceIds) || !result.sourceIds.length || result.sourceIds.some(id => !byId.has(id))) throw fault('INVALID_RESULT', '稿件必须有实际读取的公开正文或视频描述，只有标题不足以发帖');
   const title = text(result.title, 100), body = text(result.body, 4000), topic = safeTopic(result.topic);
   if (!topic || title.length < 4 || [...title].length > 20 || body.length < 120 || [...body].length > 700) throw fault('INVALID_RESULT', '稿件主题或长度不合格');
-  if (/\d{6,}|QQ|私聊|群聊|主人|控制令牌|API.?key|cookie|[A-Z]:\\|我(?:去过|买过|使用过|上班|亲身体验|旅行时)|内部日记/iu.test(title + body)) throw fault('INVALID_RESULT', '稿件含私密材料或虚构亲历');
-  const combined = normalize(title + body);
-  if (priorPosts.some(p => similar(combined, p.comparisonText))) throw fault('INVALID_RESULT', '稿件与已发布内容过于相似');
-  for (const s of allowed) {
-    const original = normalize(s.excerpt);
-    for (let i = 0; i + 55 <= combined.length; i += 12) if (original.includes(combined.slice(i, i + 55))) throw fault('INVALID_RESULT', '引用过长，需原创表达');
-  }
   if (!Array.isArray(result.slides) || !result.slides.length || result.slides.length > config.limits.generatedImagesPerPost) throw fault('INVALID_RESULT', '图解数量无效');
   const slides = result.slides.map(s => {
     if (!text(s.heading, 50) || [...String(s.heading)].length > 28 || !Array.isArray(s.points) || s.points.length < 2 || s.points.length > 4 || s.points.some(p => !text(p.label,100) || !text(p.detail,200) || [...String(p.label)].length > 16 || [...String(p.detail)].length > 60)) throw fault('INVALID_RESULT', '图解缺少信息结构');
     return { heading: text(s.heading, 28), points: s.points.map(p => ({ label: text(p.label, 16), detail: text(p.detail, 60) })) };
   });
-  const selected = result.sourceIds.map(id => byId.get(id));
-  const finalBody = body + '\n\n资料：' + selected.slice(0, 2).map(s => s.author + '《' + s.title.slice(0, 35) + '》 ' + s.url).join('\n') + '\n\nAI 创作 · ' + config.botName;
+  const slideTexts = slides.map(s => [s.heading, ...s.points.flatMap(p => [p.label, p.detail])].join('\n'));
+  const visible = [title, body, ...slideTexts].join('\n'), combined = normalize(visible);
+  if (/\d{6,}|QQ|私聊|群聊|主人|控制令牌|API.?key|cookie|[A-Z]:\\|我(?:们)?(?:自己|亲自|最近|曾经|以前|刚刚|昨天|上周|也|已经|一直|经常){0,3}(?:去过|买过|买了|用过|使用过|试过|上班|亲身体验|旅行时)|我(?:们)?(?:看完|完整看过).*视频|内部日记/iu.test(visible)) throw fault('INVALID_RESULT', '正文或图中文字含私密材料或虚构亲历');
+  if (priorPosts.some(p => [title + '\n' + body, ...slideTexts, combined].some(part => similar(part, p.comparisonText)))) throw fault('INVALID_RESULT', '正文或图解与已发布内容过于相似');
+  for (const s of allowed) {
+    const original = normalize(s.excerpt);
+    for (let i = 0; i + 55 <= combined.length; i++) if (original.includes(combined.slice(i, i + 55))) throw fault('INVALID_RESULT', '正文或图解引用过长，需原创表达');
+  }
+  const selected = [...new Set(result.sourceIds)].map(id => byId.get(id));
+  const finalBody = body + '\n\n资料：' + selected.map(s => text(s.author, 16) + '《' + text(s.title, 24) + '》 ' + s.url).join('\n') + '\n\nAI 创作 · ' + config.botName;
   if ([...finalBody].length > 980) throw fault('INVALID_RESULT', '添加来源后超长');
   return { title, body: finalBody, topic, slides, sources: selected, creator: config.botId, creatorName: config.botName, aiGenerated: true,
-    comparisonText: title + '\n' + body, fingerprint: hash(normalize(title + body)), createdAt: new Date().toISOString() };
+    comparisonText: visible, fingerprint: hash(combined), createdAt: new Date().toISOString() };
 }

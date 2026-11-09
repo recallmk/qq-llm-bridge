@@ -54,37 +54,63 @@ export class Xiaohongshu {
       publisherUrl: PUBLISH, managerUrl: MANAGER, editorAfterUpload: 'verify_at_natural_schedule', finalPublish: 'not_executed' };
   }
   async search(topic, limit) {
+    const candidateLimit = Math.min(24, Math.max(0, Math.floor(Number(limit) || 0)) * 3);
+    if (!candidateLimit) return [];
     await this.browser.navigate('https://www.xiaohongshu.com/search_result?keyword=' + encodeURIComponent(topic) + '&source=web_explore_feed');
-    await wait(1600, this.browser.signal); const snapshot = await this.browser.snapshot(); detectGate(snapshot);
-    const rows = await this.browser.run(limit => {
-      const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
-      return [...document.querySelectorAll('a[href*="/explore/"],a[href*="/discovery/item/"]')].filter(visible).map(e => ({
-        originalUrl: e.href, title: (e.innerText || e.getAttribute('title') || '').trim().slice(0, 160)
-      })).filter(r => /\/(?:explore|discovery\/item)\/[0-9a-f]{24}/i.test(r.originalUrl)).slice(0, limit * 3);
-    }, limit);
-    return [...new Map(rows.map(r => [r.originalUrl.match(/\/(?:explore|discovery\/item)\/([0-9a-f]{24})/i)?.[1], r])).values()].slice(0, limit);
+    let candidates = [], previous = '', stable = 0;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const snapshot = await this.browser.snapshot(); detectGate(snapshot);
+      const rows = await this.browser.run(candidateLimit => {
+        const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+        return [...document.querySelectorAll('a[href*="/explore/"],a[href*="/discovery/item/"]')].filter(visible).map(e => ({
+          originalUrl: e.href, title: (e.innerText || e.getAttribute('title') || '').trim().slice(0, 160)
+        })).filter(r => /\/(?:explore|discovery\/item)\/[0-9a-f]{24}/i.test(r.originalUrl)).slice(0, candidateLimit * 3);
+      }, candidateLimit);
+      const unique = new Map();
+      for (const row of rows) {
+        const id = row.originalUrl.match(/\/(?:explore|discovery\/item)\/([0-9a-f]{24})/i)?.[1];
+        if (!unique.has(id) || !unique.get(id).title && row.title) unique.set(id, row);
+      }
+      candidates = [...unique.values()].slice(0, candidateLimit);
+      const signature = JSON.stringify(candidates);
+      stable = candidates.length && signature === previous ? stable + 1 : 0;
+      previous = signature;
+      if (candidates.length >= candidateLimit || stable >= 2) break;
+      if (attempt < 9) await wait(500, this.browser.signal);
+    }
+    return candidates;
   }
   async read(row, topic, ownPosts = []) {
     const contentId = row.originalUrl.match(/\/(?:explore|discovery\/item)\/([0-9a-f]{24})/i)?.[1];
     if (!contentId) throw fault('PATH_DENIED', '不是允许的笔记链接');
     await this.browser.navigate(row.originalUrl);
-    await wait(1500, this.browser.signal); const snapshot = await this.browser.snapshot(); detectGate(snapshot);
-    const data = await this.browser.run(() => {
-      const titleNode = document.querySelector('#detail-title'), desc = document.querySelector('#detail-desc');
-      const authorNode = document.querySelector('.author-container .username,.author-wrapper .username,.author .username,.author-container a.name');
-      const authorLink = document.querySelector('.author-container a[href*="/user/profile/"],.author-wrapper a[href*="/user/profile/"],.author a[href*="/user/profile/"]');
-      const excerpt = (desc?.innerText || '').trim();
-      const video = !!document.querySelector('video');
-      const captions = [...document.querySelectorAll('video')].flatMap(v => [...v.textTracks].flatMap(t => [...(t.activeCues || [])].map(c => c.text))).join('\n');
-      return { title: (titleNode?.innerText || '').trim(), excerpt: excerpt.slice(0, 420), truncated: excerpt.length > 420,
-        author: (authorNode?.innerText || authorLink?.innerText || '').trim(), authorUrl: authorLink?.href || '',
-        video, captions: captions.slice(0, 120) };
-    });
+    let snapshot, data;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      snapshot = await this.browser.snapshot(); detectGate(snapshot);
+      data = await this.browser.run(() => {
+        const titleNode = document.querySelector('#detail-title'), desc = document.querySelector('#detail-desc');
+        const authorNode = document.querySelector('.author-container .username,.author-wrapper .username,.author .username,.author-container a.name');
+        const authorLink = document.querySelector('.author-container a[href*="/user/profile/"],.author-wrapper a[href*="/user/profile/"],.author a[href*="/user/profile/"]');
+        const excerpt = Array.from((desc?.innerText || '').trim());
+        const video = !!document.querySelector('video');
+        const captions = Array.from([...document.querySelectorAll('video')].flatMap(v => [...v.textTracks].flatMap(t => [...(t.activeCues || [])].map(c => c.text))).join('\n').trim());
+        return { title: (titleNode?.innerText || '').trim(), excerpt: excerpt.slice(0, 900).join(''),
+          textLength: excerpt.length, readChars: Math.min(excerpt.length, 900), truncated: excerpt.length > 900,
+          author: (authorNode?.innerText || authorLink?.innerText || '').trim(), authorUrl: authorLink?.href || '',
+          video, captions: captions.slice(0, 120).join(''), captionsTruncated: captions.length > 120 };
+      });
+      if (/笔记暂时无法浏览|内容不存在|内容已删除/.test(snapshot.text) || data.author && (data.excerpt || data.captions)) break;
+      if (attempt < 9) await wait(500, this.browser.signal);
+    }
     const base = { id: 'src_' + hash(['xiaohongshu', contentId]).slice(0, 20), platform: 'xiaohongshu', contentId,
       url: 'https://www.xiaohongshu.com/explore/' + contentId, originalUrl: row.originalUrl, fetchedAt: new Date().toISOString(), topic,
-      author: text(data.author, 120), authorUrl: data.authorUrl, title: text(data.title || row.title, 120), readRange: [] };
+      author: text(data.author, 120), authorUrl: data.authorUrl, title: text(data.title || row.title, 120), readRange: [],
+      titleOrigin: data.title ? 'detail' : row.title ? 'search_card' : 'none',
+      textLength: data.textLength, readChars: data.readChars, truncated: data.truncated, captionsTruncated: data.captionsTruncated };
     if (base.title) base.readRange.push('title');
-    if (data.excerpt) base.readRange.push(data.video ? 'video_description_excerpt' : 'body_excerpt');
+    base.readDepth = data.excerpt ? (data.video ? 'video_description_' : 'body_') + (data.truncated ? 'excerpt' : 'text') :
+      data.captions ? 'captions_excerpt' : base.title ? 'title_only' : 'none';
+    if (data.excerpt) base.readRange.push(base.readDepth);
     if (data.captions) base.readRange.push('active_captions_excerpt');
     base.excerpt = text([data.excerpt, data.captions].filter(Boolean).join('\n'), 2600);
     base.fingerprint = hash(normalize(base.title + base.excerpt));

@@ -20,6 +20,7 @@ function link(url,label){const n=el('a',label);try{const u=new URL(url);if(u.pro
 async function api(route,body){const r=await fetch(route,{method:body?'POST':'GET',headers:{'x-qq-token':token,...(body?{'content-type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});const v=await r.json();if(!r.ok||v.ok===false)throw Error(v.error||'读取失败');return v}
 function fill(id,nodes){$(id).replaceChildren(...nodes)}
 function when(slot){return slot?slot.day+' '+slot.time+' '+slot.timeZone:'—'}
+function readDepth(source){const labels={body_text:'页面正文文字',body_excerpt:'部分正文',video_description_text:'视频描述文字',video_description_excerpt:'部分视频描述',captions_excerpt:'部分字幕',title_only:'仅标题',none:'未读到内容'};const depth=source.readDepth||(source.readRange||[]).find(r=>labels[r]);return source.unavailable?'未取得可用材料':labels[depth]||'按记录范围读取'}
 function render(v){data=v;if(!v.schedule)throw Error(v.reason||'社交配置未加载');$('title').textContent=v.botName+' · 公开阅读与原创发布';$('subtitle').textContent=v.timeZone+' · 允许时段 '+v.window.join('–')+' · '+(v.busy?'后台任务进行中':'空闲');
 fill('schedule',[el('p','下次固定浏览：'+when(v.schedule.browse.next)),el('p','下次固定发布：'+when(v.schedule.publish.next)),el('p','补发机会：'+when(v.schedule.retry.next))]);
 $('switches').textContent='浏览：'+(v.switches.browsePaused?'已暂停':'启用')+'　发布：'+(v.switches.publishPaused?'已暂停':'启用');
@@ -29,7 +30,17 @@ const l=v.budget.limits;$('limits').textContent='每平台每天最多 '+l.items
 fill('accounts',v.accounts.map(a=>{const n=el('div');n.append(el('p',a.platform+' · '+a.accountId));for(const mode of ['browse','publish'])n.append(el('p',(mode==='browse'?'浏览':'发布')+'：'+(a[mode]?.status||'尚未检查')+(a[mode]?.reason?' · '+a[mode].reason:'')));for(const p of a.posts||[]){const r=el('p',(p.creator||'')+' · '+p.publishedAt+' ');r.append(link(p.url,'查看帖子'));n.append(r)}return n}));
 fill('interests',v.interests.length?v.interests.map(i=>el('p',i.topic+' · '+i.stance+' · '+(i.stability==='tentative'?'初步倾向':'不同时间与来源支持')+' · '+i.reason)):[el('p','尚未从自然阅读中形成兴趣记录。')]);
 fill('reports',v.reports.length?v.reports.map(r=>el('p',r.at+' · '+r.code+' · '+r.message,'error')):[el('p','没有待处理报告。')]);
-fill('tasks',v.tasks.length?v.tasks.map(t=>{const d=el('details'),s=el('summary',(t.kind==='browse'?'浏览':'发布')+' · '+t.period+' · '+(t.result?.sharedQuotaSatisfied?'共享账号本周配额已完成':names[t.status]||t.status));d.append(s,el('p',t.id),el('p','实际来源 '+t.actualSourceCount+' 条；'+(t.reason||t.result?.reason||'')));if(t.result?.url)d.append(link(t.result.url,'已确认帖子'));if(t.draft){d.append(el('h3',t.draft.title),el('pre',t.draft.body),el('p','创作者：'+t.draft.creatorName+' · 指纹：'+t.draft.fingerprint));if(!['confirming','succeeded','cancelled'].includes(t.status)){const b=el('button','取消待发草稿');b.onclick=()=>act({action:'cancel-draft',taskId:t.id});d.append(b)}}return d}):[el('p','尚无日程任务。接入检查不会制造浏览或发布记录。')]);
+fill('tasks',v.tasks.length?v.tasks.map(t=>{
+const d=el('details'),s=el('summary',(t.kind==='browse'?'浏览':'发布')+' · '+t.period+' · '+(t.result?.sharedQuotaSatisfied?'共享账号本周配额已完成':t.result?.skipped?'本次不发帖':names[t.status]||t.status));
+d.append(s,el('p',t.id),el('p','可用来源 '+t.actualSourceCount+' 条；'+(t.reason||t.result?.reason||'')));
+if(t.plan?.reason)d.append(el('p','为什么想读：'+t.plan.reason));
+for(const q of t.plan?.queries||[])d.append(el('p','想弄明白：'+q.topic+' · '+q.question));
+for(const source of t.readingSources||[]){const p=el('p',readDepth(source)+(Number.isFinite(source.readChars)?' · '+source.readChars+' 字':'')+(source.truncated?' · 后续文字未读取':'')+' ');p.append(link(source.url,source.title||'查看原帖'));d.append(p)}
+if(t.readingResult)d.append(el('p','保留记忆 '+t.readingResult.memories+' 条，兴趣变化 '+t.readingResult.interests+' 条，临时笔记 '+t.readingResult.notes+' 条。'));
+if(t.result?.url)d.append(link(t.result.url,'已确认帖子'));
+const draft=t.draft||t.draftText;
+if(draft){d.append(el('h3',draft.title),el('pre',draft.body),el('p','创作者：'+draft.creatorName+(t.draft?'':' · 文稿已保存，配图待完成')));if(!['confirming','succeeded','cancelled'].includes(t.status)){const b=el('button','取消待发草稿');b.onclick=()=>act({action:'cancel-draft',taskId:t.id});d.append(b)}}
+return d}):[el('p','尚无日程任务。接入检查不会制造浏览或发布记录。')]);
 fill('memories',v.memories.length?v.memories.map(m=>{const d=el('details');d.append(el('summary',m.topic+' · '+m.kind),el('p',m.text),el('p','保留原因：'+m.reason));for(const s of m.sources){const p=el('p',s.author+' · '+s.fetchedAt+' · 实际读取 '+s.readRange.join('、')+' ');p.append(link(s.url,'原始内容'));d.append(p)}if(m.revises)d.append(el('p','修正 '+m.revises+'；依据 '+m.changeReason));return d}):[el('p','尚无已选择的公开长期记忆。')]);}
 async function refresh(){try{render(await api('/social/status'));$('error').textContent=data.lastError||'';$('error').hidden=!data.lastError}catch(e){$('error').textContent=e.message;$('error').hidden=false}}
 async function act(body){if(working)return;working=true;document.querySelectorAll('button').forEach(b=>b.disabled=true);try{await api('/social/control',body);await refresh()}catch(e){$('error').textContent=e.message;$('error').hidden=false}finally{working=false;document.querySelectorAll('button').forEach(b=>b.disabled=false)}}

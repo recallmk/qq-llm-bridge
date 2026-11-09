@@ -61,7 +61,7 @@ const cfg = {
   groupRequireAt: true,
   debounceMs: 1500,
   maxDebounceMs: 5000,
-  privateBatch: { pauseMs: 8000, maxWaitMs: 45000 },
+  privateBatch: { pauseMs: 3000, maxWaitMs: 45000 },
   maxQueuedTurns: 8,
   send: { intervalMs: 1500, maxPerMinute: 12, globalMaxPerMinute: 36, maxQueuedMessages: 100 },
   dedup: { ttlMs: 600_000, maxEntries: 5000 },
@@ -119,7 +119,7 @@ cfg.quoteReply = { enabled: true, groupMode: 'model', private: false, ...(rawCfg
 if (!['model', 'always'].includes(cfg.quoteReply.groupMode)) cfg.quoteReply.groupMode = 'model';
 cfg.control = { enabled: true, port: 3102, ...(rawCfg.control ?? {}) };
 cfg.tools = { enabled: true, ...(rawCfg.tools ?? {}) };
-cfg.privateBatch = { pauseMs: 8000, maxWaitMs: 45000, ...(rawCfg.privateBatch ?? {}) };
+cfg.privateBatch = { pauseMs: 3000, maxWaitMs: 45000, ...(rawCfg.privateBatch ?? {}) };
 cfg.privateBatch.pauseMs = Math.max(1000, Math.min(30_000, Number(cfg.privateBatch.pauseMs) || 8000));
 cfg.privateBatch.maxWaitMs = Math.max(cfg.privateBatch.pauseMs, Math.min(120_000, Number(cfg.privateBatch.maxWaitMs) || 45000));
 cfg.send = { intervalMs: 1500, maxPerMinute: 12, globalMaxPerMinute: 36, maxQueuedMessages: 100, ...(rawCfg.send ?? {}) };
@@ -837,6 +837,7 @@ async function processTurn(key, batch) {
       socialEnabled: Boolean(social),
       computerControl: scope.ownerTools,
       attachedImages: visual.attachedImages, imageWarnings: visual.warnings });
+    const modelStarted = Date.now();
     const { result, sid } = await askModel(key, promptText, scope);
     scope.completed = true;
     const cost = turnCost(result.usage);
@@ -869,7 +870,7 @@ async function processTurn(key, batch) {
     const replyTo = cfg.quoteReply.enabled && meta.replyToMessageId && (meta.isGroup ? cfg.quoteReply.groupMode === 'always' : cfg.quoteReply.private)
       ? meta.replyToMessageId
       : undefined;
-    log(`回复 ${out.length} 字${replyTo ? '（引用）' : ''}，${((Date.now() - started) / 1000).toFixed(1)}s，本turn ${yuan(cost)}（累计 ${yuan(isOwner(meta.senderId) ? usage.ownerCny : userSpent(meta.senderId))}）`);
+    log(`回复 ${out.length} 字${replyTo ? '（引用）' : ''}，准备 ${((modelStarted - started) / 1000).toFixed(1)}s，模型 ${((Date.now() - modelStarted) / 1000).toFixed(1)}s，总计 ${((Date.now() - started) / 1000).toFixed(1)}s，本turn ${yuan(cost)}（累计 ${yuan(isOwner(meta.senderId) ? usage.ownerCny : userSpent(meta.senderId))}）`);
     const sent = await send(target, out, { replyTo, valid, remember: isFish, partnerId: meta.senderId });
     if (!onebotOk(sent)) { log(`回复未完整送达 ${sent.sentParts}/${sent.totalParts}，不自动重发`); return; }
     scope.replyForCarry = out;
